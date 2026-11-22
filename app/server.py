@@ -396,9 +396,18 @@ def create_app() -> FastAPI:
         role = cfg.get("role")
         if role not in config.VALID_ROLES:
             return _splash(cfg)
+        # A controller opens on its content - adding and changing content is what people
+        # come to it for - with the screens it controls on the next tab.
         if role == "controller":
-            return _control_home(cfg)
+            return _content_page(cfg, device_id)
         return _display_home(cfg)
+
+    @app.get("/screens", response_class=HTMLResponse)
+    def screens():
+        cfg = current()
+        if cfg.get("role") != "controller":
+            return RedirectResponse("/", status_code=303)
+        return _control_home(cfg)
 
     @app.get("/content", response_class=HTMLResponse)
     def content_page():
@@ -1113,13 +1122,14 @@ def create_app() -> FastAPI:
         # Send it the playlist straight away, so a freshly paired screen starts
         # playing instead of sitting blank until the next content change.
         _autopush(background)
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse("/screens", status_code=303)
 
     @app.get("/displays/remove", response_class=HTMLResponse)
     def displays_remove_confirm(request: Request):
         cfg = current()
         return _page("Unpair a display", cfg.get("role") or "display", cfg,
-                     _remove_display_body(cfg, request.query_params.get("device_id", ""), device_id))
+                     _remove_display_body(cfg, request.query_params.get("device_id", ""), device_id),
+                     active="screens")
 
     @app.post("/api/displays/remove")
     def displays_remove(device: str = Form(..., alias="device_id"), confirm: str = Form(default="")):
@@ -1127,10 +1137,10 @@ def create_app() -> FastAPI:
             return RedirectResponse(f"/displays/remove?device_id={quote(device)}", status_code=303)
         gone = next((d for d in pairing.list_displays() if d["device_id"] == device), None)
         if gone is None:                   # already unpaired
-            return RedirectResponse("/", status_code=303)
+            return RedirectResponse("/screens", status_code=303)
         pairing.remove_display(device)
         activity.log("Unpaired a display", gone.get("name") or "")
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse("/screens", status_code=303)
 
     @app.post("/api/push")
     def push(background: BackgroundTasks):
@@ -1731,23 +1741,22 @@ def _header(cfg: dict, role: str) -> str:
 
 
 def _nav(active: str, role: str) -> str:
-    """The pill nav. Every device has a Content tab. On a controller it comes first,
-    ahead of Screens: that is where content is added, and it should look it. On a
-    display it comes after Home, which says what the screen is playing - and, on a
-    controlled screen, that content is added on its controller. Settings opens the
-    slide-out drawer. Every tab is a real destination."""
-    def on(key):
-        return ' class="on"' if key == active else ""
+    """The pill nav. Every device has a Content tab. A controller opens on its content
+    and the tab comes first, ahead of Screens: that is where content is added, and it
+    should look it. On a display it comes after Home, which says what the screen is
+    playing - and, on a controlled screen, that content is added on its controller.
+    Settings opens the slide-out drawer. Every tab is a real destination."""
+    def on(*keys):
+        return ' class="on"' if active in keys else ""
     settings = f'<a href="#" onclick="toggleSettings();return false;"{on("settings")}>Settings</a>'
-    content = f'<a href="/content"{on("content")}>Content</a>'
     if role == "controller":
-        tabs = (f'{content}'
-                f'<a href="/"{on("home")}>Screens</a>'
+        tabs = (f'<a href="/content"{on("content", "home")}>Content</a>'
+                f'<a href="/screens"{on("screens")}>Screens</a>'
                 f'<a href="/health"{on("health")}>Health</a>'
                 f'{settings}')
     else:
         tabs = (f'<a href="/"{on("home")}>Home</a>'
-                f'{content}'
+                f'<a href="/content"{on("content")}>Content</a>'
                 f'<a href="/health"{on("health")}>Health</a>'
                 f'{settings}')
     return f'\n      <nav class="nav" aria-label="Sections">{tabs}</nav>\n    '
@@ -2010,7 +2019,7 @@ def _remove_display_body(cfg: dict, target: str, device_id: str) -> str:
                    f"&ldquo;Re-pair this screen&hellip;&rdquo; and press &ldquo;Yes, show a pairing "
                    f"code&rdquo;. Then enter that code under &ldquo;Find displays&rdquo; here.")
     return _confirm_card(f"Unpair {dname}?", f"{dname} gets its content from {device}. If you unpair it:",
-                         bullets, "Keep it paired", "/", f"Yes, unpair {dname}", "/api/displays/remove",
+                         bullets, "Keep it paired", "/screens", f"Yes, unpair {dname}", "/api/displays/remove",
                          fields={"device_id": d["device_id"]},
                          closing=f"Only want to change what {dname} shows? Change the playlist on the "
                                  f"Content page instead.")
@@ -3047,9 +3056,9 @@ def _push_card() -> str:
 
 
 def _control_home(cfg: dict) -> HTMLResponse:
-    # The screens hub: the paired displays and finding new ones. Push moved to the
-    # Content page (next to the playlist), and the library lives there too.
-    banner = _promote_banner(promote.conversion_state())
+    # The screens hub (the Screens tab, /screens): the paired displays and finding new
+    # ones. Push, the library and the PowerPoint note are on the Content page, which is
+    # where a controller opens.
 
     displays = pairing.list_displays()
     if displays:
@@ -3124,13 +3133,15 @@ def _control_home(cfg: dict) -> HTMLResponse:
     """
     # The playlist and its Push button both live on the Content page now; this page
     # is purely the screens hub — the paired displays and finding new ones to pair.
-    return _page("Screens", "controller", cfg, intro + banner + find)
+    return _page("Screens", "controller", cfg, intro + find, active="screens")
 
 
 def _content_page(cfg: dict, device_id: str = "") -> HTMLResponse:
-    """The content library on its own page (controller nav → Content). Targeting
-    offers this controller's own screen plus every paired display."""
+    """The content library (controller nav → Content, and where a controller opens).
+    Targeting offers this controller's own screen plus every paired display. The note
+    about PowerPoint support is here, next to the upload box it is about."""
     role = cfg.get("role") or "display"
+    banner = _promote_banner(promote.conversion_state()) if role == "controller" else ""
     displays = pairing.list_displays() if role == "controller" else []
     targetable = ([{"device_id": device_id, "name": cfg["name"] + " · this screen"}] + displays) if displays else []
     intro = ('<p class="eyebrow">Playlist &amp; media</p><h1>Content</h1>'
@@ -3141,4 +3152,5 @@ def _content_page(cfg: dict, device_id: str = "") -> HTMLResponse:
     # Only a controller with somewhere to send to gets the card — on a lone controller
     # or a display it would do nothing.
     push = _push_card() if (role == "controller" and displays) else ""
-    return _page("Content", role, cfg, intro + push + _content_body(cfg, targetable), active="content")
+    return _page("Content", role, cfg, intro + banner + push + _content_body(cfg, targetable),
+                 active="content")

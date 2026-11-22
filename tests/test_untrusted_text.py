@@ -37,7 +37,7 @@ def test_the_first_run_screen_shows_the_device_name_as_text():
 
 
 def test_find_displays_puts_network_names_in_as_text():
-    page = _client(role="controller").get("/").text
+    page = _client(role="controller").get("/screens").text
     script = page[page.index("async function findDisplays"):]
     script = script[:script.index("</script>")]
     for raw in ("${x.name||x.address}", "${x.address}", "${x.port}"):
@@ -51,7 +51,7 @@ def test_a_displays_id_goes_into_the_screens_page_as_text():
     from app import pairing
     pairing.add_display_record({"device_id": 'x"><b>evil</b>', "name": "Lobby",
                                 "address": "192.0.2.8", "port": 8080})
-    page = _client(role="controller").get("/").text
+    page = _client(role="controller").get("/screens").text
     assert '"><b>evil</b>' not in page
     assert 'value="x&quot;&gt;&lt;b&gt;evil&lt;/b&gt;"' in page
 

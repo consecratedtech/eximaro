@@ -161,7 +161,7 @@ def test_the_unpair_screen_names_items_that_would_play_nowhere():
 def test_the_explicit_yes_unpairs_the_display():
     pairing.add_display_record(dict(LOBBY))
     r = _post(_client("controller"), "/api/displays/remove", device_id=LOBBY["device_id"], confirm="yes")
-    assert r.headers["location"] == "/" and pairing.list_displays() == []
+    assert r.headers["location"] == "/screens" and pairing.list_displays() == []
 
 
 def test_the_unpair_screen_is_harmless_for_an_unknown_display():
@@ -171,7 +171,7 @@ def test_the_unpair_screen_is_harmless_for_an_unknown_display():
 
 def test_the_screens_page_x_opens_the_screen():
     pairing.add_display_record(dict(LOBBY))
-    page = _client("controller").get("/").text
+    page = _client("controller").get("/screens").text
     assert 'action="/displays/remove"' in page and 'action="/api/displays/remove"' not in page
 
 
@@ -385,7 +385,7 @@ def test_a_yes_for_something_already_gone_changes_nothing():
     r = _post(client, "/api/content/remove", item_id="nope", confirm="yes")
     assert r.headers["location"] == "/content"
     r = _post(client, "/api/displays/remove", device_id="nope", confirm="yes")
-    assert r.headers["location"] == "/"
+    assert r.headers["location"] == "/screens"
 
 
 # --- names are escaped -------------------------------------------------------------
