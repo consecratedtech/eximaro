@@ -1074,6 +1074,9 @@ def create_app() -> FastAPI:
         except Exception as exc:
             print(f"push: delivered, but could not save the controller's current name "
                   f"and address: {exc}", file=sys.stderr, flush=True)
+        # Pushing again is how people try again: a deck Google turned away a while ago
+        # is asked about afresh on the screen's next poll.
+        net.ask_again([i.get("src") for i in (sync.screen_items() or [])])
         return {"ok": True, "name": current()["name"]}
 
     # --- pairing: controller side -------------------------------------------
@@ -1133,6 +1136,8 @@ def create_app() -> FastAPI:
 
     @app.post("/api/push")
     def push(background: BackgroundTasks):
+        # This screen too: a deck Google turned away a while ago is asked about afresh.
+        net.ask_again([i["ref"] for i in library.list_items() if i.get("type") == "url"])
         displays = pairing.list_displays()
         if not displays:
             return {"results": [], "message": "No displays paired yet."}

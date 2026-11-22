@@ -140,6 +140,14 @@ def _note_online(online: bool, now: float) -> None:
 # 15-minute re-mount so a device makes about eight loads an hour in total, not one
 # per screen poll.
 PROBE_CACHE_SECONDS = 900
+# Google's "no" isn't always its last word: it turns a public deck away now and then.
+# So a deck it turned away is asked about again this soon while the two minutes of
+# trying last, and if Google keeps saying no the deck is left alone for QUIET_PERIOD.
+# Before, one "no" kept the slides off the screen for a quarter of an hour.
+REFUSED_RECHECK = 40
+# A push asks again about a deck Google turned away (see ask_again), unless Google was
+# asked about it less than this long ago.
+ASK_AGAIN_AFTER = 30
 PROBE_TIMEOUT = 6.0
 _UA = ("Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) "
        "Chrome/154.0.0.0 Safari/537.36")
@@ -228,7 +236,7 @@ def probe(url: str, now: float = None, starting: bool = False):
         counts = True
         try:
             ok, reason = _judge(*_fetch(web_link(url)))
-            keep = PROBE_CACHE_SECONDS
+            keep = PROBE_CACHE_SECONDS if ok else REFUSED_RECHECK
         except urllib.error.URLError as exc:
             # The request never got to Google: the name didn't resolve, or no connection
             # was made - the network isn't there yet, which is normal just after a boot.
@@ -262,6 +270,23 @@ def last_probe(url: str):
     makes the device load a deck: only the screen's own rate-limited checks do that."""
     hit = _probe_cache.get(url)
     return (hit[1], hit[2]) if hit else None
+
+
+def ask_again(urls, now: float = None) -> None:
+    """Content was just sent to the screen (a push): for each deck Google last turned
+    away, forget that answer and any quiet period, so the screen's next poll asks Google
+    afresh. Pushing again is how people try again, and it used to change nothing for a
+    quarter of an hour. A deck asked about in the last ASK_AGAIN_AFTER seconds keeps its
+    answer, so a run of pushes can't become a run of loads."""
+    now = time.time() if now is None else now
+    with _lock:
+        for url in urls:
+            hit = _probe_cache.get(url) if isinstance(url, str) else None
+            if not hit or hit[1] or now - hit[0] < ASK_AGAIN_AFTER:
+                continue
+            _probe_cache.pop(url, None)
+            _quiet.pop(url, None)
+            _failing.pop(url, None)
 
 
 # A web address the way the screen's browser reads it. Chromium forgives what Python's
