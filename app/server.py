@@ -2822,9 +2822,10 @@ def _display_home(cfg: dict) -> HTMLResponse:
     # BELOW the content, not at the top: at the top it read as the first thing to try
     # when a screen looked stuck, and people reached for it (or Unpair) to "fix" one.
     pushed = sync.screen_items()
-    pushed_card = ""
+    pushed_card = playing = ""
     if pushed is not None:
         from_name = _esc((pairing.get_controller() or {}).get("name") or "its controller")
+        playing = _playing_now(pushed, from_name)
         pushed_card = f"""
           <div class="card note">
             <h2>Remove {from_name}&rsquo;s content from this screen</h2>
@@ -2847,7 +2848,55 @@ def _display_home(cfg: dict) -> HTMLResponse:
       <h1>Display</h1>
       <p class="lead">{lead}</p>
     """
-    return _page("Display", "display", cfg, intro + section + _content_body(cfg) + pushed_card)
+    return _page("Display", "display", cfg,
+                 intro + section + playing + _content_body(cfg) + pushed_card)
+
+
+def _playing_now(pushed: list, from_name: str) -> str:
+    """What this screen is playing from its controller, read-only: each item with its
+    link, and when the screen is holding one back, why and when it asks again. Before
+    this the page only gave a count, so nobody could see what was on the screen or why
+    a deck wasn't. Only answers already in hand are read: opening this page never asks
+    Google anything. `from_name` comes escaped."""
+    rows = ""
+    for it in pushed:
+        kind = it.get("type")
+        src = it.get("src") if isinstance(it.get("src"), str) else ""
+        if kind == "url" and it.get("youtube"):
+            label = "YouTube video"
+        elif kind == "url" and net.is_slides(src):
+            label = "Google Slides"
+        elif kind == "url":
+            label = "Web page"
+        elif kind == "slideshow":
+            n = len(it.get("srcs") or [])
+            label = f"Slideshow &middot; {n} slide{'' if n == 1 else 's'}"
+        elif kind == "video":
+            label = "Video"
+        else:
+            label = "Picture"
+        link = src if src.startswith(("http://", "https://")) else ""
+        src_html = (
+            f'<span class="srcrow"><span class="src" title="{_esc(link)}">{_esc(link)}</span>'
+            f'<button type="button" class="copy" data-copy="{_esc(link)}" '
+            f'onclick="copyUrl(this)">Copy</button></span>' if link else "")
+        note = ""
+        verdict = net.last_probe(link) if link and net.is_slides(link) else None
+        if verdict and not verdict[0]:
+            wait = net.quiet_for(link)
+            when = (f"It asks Google again in about {int((wait + 59) // 60)} minutes."
+                    if wait > 60 else "It asks Google again within a minute.")
+            note = f'<span class="slidenote">Not showing yet: {_esc(verdict[1])}. {when}</span>'
+        rows += (f'<div class="item"><span class="name"><span class="nm">{label}</span></span>'
+                 f'{src_html}{note}</div>')
+    if not rows:
+        rows = f'<p class="hint">Nothing: {from_name} sent an empty playlist.</p>'
+    return f"""
+          <div class="card">
+            <h2>Playing now</h2>
+            <p class="hint">Sent from {from_name}, played in this order.</p>
+            {rows}
+          </div>"""
 
 
 def _promote_banner(conv: dict) -> str:
