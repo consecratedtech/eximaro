@@ -78,8 +78,46 @@ def test_an_empty_push_says_so():
     assert "sent an empty playlist" in c.get("/").text
 
 
-def test_nothing_pushed_means_no_playing_now_card():
-    assert "Playing now" not in _display().get("/").text
+def test_with_the_controllers_content_taken_off_it_plays_its_own_and_says_so():
+    from app import library
+    c = _display()
+    library.add_url("https://example.com/menu")
+    page = c.get("/").text
+    assert "Playing now" in page and "content was taken off this screen here" in page
+    assert "https://example.com/menu" in page
+
+
+def test_a_controlled_screen_leads_with_its_controller_and_a_way_there():
+    c = _display()
+    _push(c, [{"type": "url", "seconds": 15, "url": DECK}])
+    page = c.get("/").text
+    assert page.index("Controlled by eximaro-c0ffee") < page.index("Playing now")
+    assert 'action="http://192.0.2.5:8080/content"' in page      # opens the controller's Content page
+    assert 'action="/api/content/url"' not in page               # nothing to add here
+
+
+def test_a_screen_on_its_own_keeps_its_content_on_the_content_tab():
+    from app.server import create_app
+    cfg = config.load_config()
+    cfg["role"] = "display"
+    config.save_config(cfg)
+    c = TestClient(create_app())
+    home = c.get("/").text
+    assert "Playing now" in home and "Content tab" in home
+    assert 'action="/api/content/url"' not in home
+    page = c.get("/content").text
+    assert 'action="/api/content/url"' in page and "Add it on" not in page
+    r = c.post("/api/content/url", data={"url": "https://example.com/news", "seconds": 15},
+               follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/content"
+
+
+def test_content_comes_first_on_a_controller_and_after_home_on_a_display():
+    from app.server import _nav
+    controller = _nav("home", "controller")
+    assert controller.index(">Content<") < controller.index(">Screens<")
+    display = _nav("home", "display")
+    assert display.index(">Home<") < display.index(">Content<") < display.index(">Health<")
 
 
 def test_a_pushed_link_is_shown_as_text_not_markup():

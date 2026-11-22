@@ -129,9 +129,9 @@ def create_app() -> FastAPI:
         return cfg
 
     def _content_back() -> str:
-        # After a content change, return to where content lives for this role: a
-        # controller keeps it on the /content page, a display on its home page.
-        return "/content" if current().get("role") == "controller" else "/"
+        # After a content change, back to the Content page: every device keeps its
+        # content there (a display's home says what it is playing).
+        return "/content"
 
     def _push_now() -> list:
         """Send the current playlist to every paired display. Safe to run from a
@@ -406,10 +406,8 @@ def create_app() -> FastAPI:
         role = cfg.get("role")
         if role not in config.VALID_ROLES:
             return _splash(cfg)
-        # Only a controller has a separate Content page; a display keeps its content
-        # on its own home (with the pushed-content note), so send it there instead.
         if role != "controller":
-            return RedirectResponse("/", status_code=303)
+            return _display_content_page(cfg)
         return _content_page(cfg, device_id)
 
     @app.get("/health", response_class=HTMLResponse)
@@ -807,7 +805,7 @@ def create_app() -> FastAPI:
         cfg = current()
         role = cfg.get("role") or "display"
         return _page("Remove from the playlist", role, cfg, _remove_item_body(cfg, item_id, device_id),
-                     active="content" if role == "controller" else "home")
+                     active="content")
 
     @app.post("/api/content/remove")
     def remove_content(background: BackgroundTasks, item_id: str = Form(...),
@@ -1733,19 +1731,23 @@ def _header(cfg: dict, role: str) -> str:
 
 
 def _nav(active: str, role: str) -> str:
-    """The pill nav. A controller manages screens and a separate content library,
-    so it gets both tabs; a display's content lives on its own home, so it doesn't.
-    Settings opens the slide-out drawer. Every tab is a real destination."""
+    """The pill nav. Every device has a Content tab. On a controller it comes first,
+    ahead of Screens: that is where content is added, and it should look it. On a
+    display it comes after Home, which says what the screen is playing - and, on a
+    controlled screen, that content is added on its controller. Settings opens the
+    slide-out drawer. Every tab is a real destination."""
     def on(key):
         return ' class="on"' if key == active else ""
     settings = f'<a href="#" onclick="toggleSettings();return false;"{on("settings")}>Settings</a>'
+    content = f'<a href="/content"{on("content")}>Content</a>'
     if role == "controller":
-        tabs = (f'<a href="/"{on("home")}>Screens</a>'
-                f'<a href="/content"{on("content")}>Content</a>'
+        tabs = (f'{content}'
+                f'<a href="/"{on("home")}>Screens</a>'
                 f'<a href="/health"{on("health")}>Health</a>'
                 f'{settings}')
     else:
         tabs = (f'<a href="/"{on("home")}>Home</a>'
+                f'{content}'
                 f'<a href="/health"{on("health")}>Health</a>'
                 f'{settings}')
     return f'\n      <nav class="nav" aria-label="Sections">{tabs}</nav>\n    '
@@ -1918,7 +1920,7 @@ def _remove_item_body(cfg: dict, item_id: str, device_id: str) -> str:
     """Before an item comes off the playlist. It names the exact item - a tap on the
     wrong row of a phone-sized list is the usual mistake - and which screens lose it."""
     role = cfg.get("role") or "display"
-    back = "/content" if role == "controller" else "/"
+    back = "/content"
     items = library.list_items()
     item = next((i for i in items if i["id"] == item_id), None)
     if not item:
@@ -2703,7 +2705,7 @@ def _content_body(cfg: dict, displays=None) -> str:
         playlist_inner = rows
     else:
         playlist_inner = ('<p class="empty">Nothing yet — add a link or upload '
-                          'something below.</p>')
+                          'something above.</p>')
 
     shuffle_checked = " checked" if cfg.get("shuffle") else ""
     shuffle_row = f"""
@@ -2777,6 +2779,10 @@ def _content_body(cfg: dict, displays=None) -> str:
 
 def _display_home(cfg: dict) -> HTMLResponse:
     code = pairing.current_code()
+    claimed = pairing.is_claimed()
+    pushed = sync.screen_items()
+    controller = pairing.get_controller() or {}
+    c_name = _esc(controller.get("name") or "its controller")
     if code:
         section = f"""
           <div class="card">
@@ -2789,24 +2795,8 @@ def _display_home(cfg: dict) -> HTMLResponse:
               <button class="btn-danger" type="submit">Cancel pairing</button>
             </form>
           </div>"""
-    elif pairing.is_claimed():
-        # Top of a paired screen: who controls it and where, and where to go to change
-        # what it shows - nothing to click here that could cut it off. The name and
-        # address are refreshed by every verified push (pairing.refresh_controller),
-        # so they are the controller's real ones today, renamed or not.
-        controller = pairing.get_controller() or {}
-        c_name = _esc(controller.get("name") or "its controller")
-        c_addr = pairing.lan_address(controller.get("address"))
-        where = f' at <span class="mono">{_esc(c_addr)}</span>' if c_addr else ""
-        go_there = (f'<a href="http://{_esc(c_addr)}:{config.PORT}/content">open '
-                    f'{c_name}&rsquo;s Content page</a>' if c_addr else f"use {c_name}")
-        section = f"""
-          <div class="card">
-            <h2>Controlled by {c_name} {_tip('pairing')}</h2>
-            <p class="hint">This screen shows what <b>{c_name}</b>{where} sends it.
-              To change what&rsquo;s on it, {go_there}.</p>
-            <p class="hint">Pairing options are in Settings.</p>
-          </div>"""
+    elif claimed:
+        section = _controlled_card(controller, c_name)
     else:
         section = f"""
           <div class="card">
@@ -2817,48 +2807,134 @@ def _display_home(cfg: dict) -> HTMLResponse:
             </form>
           </div>"""
 
-    # When a controller has pushed a playlist, let the operator take it down from
-    # the display itself — important if the controller is offline and can't. It sits
-    # BELOW the content, not at the top: at the top it read as the first thing to try
-    # when a screen looked stuck, and people reached for it (or Unpair) to "fix" one.
-    pushed = sync.screen_items()
-    pushed_card = playing = ""
+    # The home says what the screen is playing; adding and changing content is on the
+    # Content tab. On a controlled screen the home is about its controller first: who
+    # it is, and that content is added THERE. With the add-a-link boxes on its home,
+    # people added the week's slides to the screen itself - where they never play while
+    # the controller's content is on - and then took that content off, or unpaired, to
+    # make them show.
     if pushed is not None:
-        from_name = _esc((pairing.get_controller() or {}).get("name") or "its controller")
-        playing = _playing_now(pushed, from_name)
-        pushed_card = f"""
+        playing = _playing_card(_pushed_entries(pushed),
+                                f"Sent from {c_name}, played in this order.",
+                                f"Nothing: {c_name} sent an empty playlist.")
+    elif claimed:
+        playing = _playing_card(
+            _own_entries(),
+            f"{c_name}&rsquo;s content was taken off this screen here, so it plays its own "
+            f"content, in this order, until the next push from {c_name}.",
+            "Nothing: this screen has no content of its own.")
+    else:
+        playing = _playing_card(_own_entries(),
+                                "Played in this order. Change it on the Content tab.",
+                                "Nothing yet: add a link or upload something on the Content tab.")
+    if claimed:
+        lead = f"It shows what {c_name} sends it."
+        tail = _fallback_card(c_name, pushed)
+    else:
+        lead = "Pair it to a controller, or add content on the Content tab."
+        tail = ""
+        if pushed is not None:          # sent by a controller it is no longer paired to
+            tail = f"""
           <div class="card note">
-            <h2>Remove {from_name}&rsquo;s content from this screen</h2>
-            <p class="hint">This screen is playing <b>{len(pushed)}</b> item(s) sent from
-              {from_name}. Only remove it if {from_name} is offline and it has to come off
-              this screen now &mdash; the next Push from {from_name} puts it back. To
-              change what plays, change it on {from_name} instead.</p>
+            <h2>Remove {c_name}&rsquo;s content from this screen</h2>
+            <p class="hint">While it is on this screen, this screen&rsquo;s own content
+              doesn&rsquo;t show.</p>
             <form method="get" action="/received/clear">
               <button class="btn-danger" type="submit">Remove pushed content&hellip;</button>
             </form>
           </div>"""
-
-    # While a controller's content is playing, this screen's own list does not show -
-    # say so, instead of inviting edits that change nothing on the wall.
-    lead = ("It plays what its controller sends. Content added below only shows if that "
-            "content is removed." if pushed is not None
-            else "Pair it to a controller, or add content directly below.")
     intro = f"""
       <p class="eyebrow">This device shows content {_tip('display')}</p>
       <h1>Display</h1>
       <p class="lead">{lead}</p>
     """
-    return _page("Display", "display", cfg,
-                 intro + section + playing + _content_body(cfg) + pushed_card)
+    return _page("Display", "display", cfg, intro + section + playing + tail)
 
 
-def _playing_now(pushed: list, from_name: str) -> str:
-    """What this screen is playing from its controller, read-only: each item with its
-    link, and when the screen is holding one back, why and when it asks again. Before
-    this the page only gave a count, so nobody could see what was on the screen or why
-    a deck wasn't. Only answers already in hand are read: opening this page never asks
-    Google anything. `from_name` comes escaped."""
-    rows = ""
+def _controller_button(controller: dict, c_name: str) -> str:
+    """A button to the controller's own Content page, when its address is known. The
+    address is refreshed by every verified push (pairing.refresh_controller)."""
+    c_addr = pairing.lan_address(controller.get("address"))
+    if not c_addr:
+        return ""
+    return (f'<form method="get" action="http://{_esc(c_addr)}:{config.PORT}/content">'
+            f'<button class="btn-primary" type="submit">Open {c_name}&rsquo;s Content page'
+            f'</button></form>')
+
+
+def _controlled_card(controller: dict, c_name: str) -> str:
+    """Top of a controlled screen's page: who controls it, and that what it shows is
+    added and changed there. Nothing here can cut the screen off its controller."""
+    c_addr = pairing.lan_address(controller.get("address"))
+    where = f'{c_name} is at <span class="mono">{_esc(c_addr)}</span>. ' if c_addr else ""
+    return f"""
+          <div class="card">
+            <h2>Controlled by {c_name} {_tip('pairing')}</h2>
+            <p>Add and change what this screen shows on <b>{c_name}</b>, not here.</p>
+            {_controller_button(controller, c_name)}
+            <p class="hint">{where}Pairing options are in Settings.</p>
+          </div>"""
+
+
+def _fallback_card(c_name: str, pushed) -> str:
+    """Bottom of a controlled screen's page: what to do when the controller can't be
+    used. Kept at the bottom on purpose: at the top, taking the controller's content off
+    read as the first thing to try when a screen looked stuck."""
+    own = len(library.list_items())
+    has = f" It has {own} item{'' if own == 1 else 's'} of its own." if own else ""
+    if pushed is not None:
+        what = (f"Only if {c_name} is offline and this screen has to change now: take "
+                f"{c_name}&rsquo;s content off this screen, and it plays its own content "
+                f"instead, until the next push from {c_name} puts it back.")
+        remove = ('<form method="get" action="/received/clear"><button class="btn-danger" '
+                  f'type="submit">Remove {c_name}&rsquo;s content&hellip;</button></form>')
+    else:
+        what = (f"{c_name}&rsquo;s content is off this screen right now, so it plays its "
+                f"own content until the next push from {c_name}.")
+        remove = ""
+    return f"""
+          <div class="card note">
+            <h2>If {c_name} can&rsquo;t be used</h2>
+            <p class="hint">{what}{has}</p>
+            <div class="row">
+              {remove}
+              <form method="get" action="/content">
+                <button class="btn-ghost" type="submit">This screen&rsquo;s own content&hellip;</button>
+              </form>
+            </div>
+          </div>"""
+
+
+def _display_content_page(cfg: dict) -> HTMLResponse:
+    """A display's own content (nav: Content). On a controlled screen it plays only while
+    the controller's content is off the screen, so the page says that before anything
+    else, with the way to the controller."""
+    warn = ""
+    if pairing.is_claimed():
+        controller = pairing.get_controller() or {}
+        c_name = _esc(controller.get("name") or "its controller")
+        if sync.screen_items() is not None:
+            state = f" {c_name}&rsquo;s content is on this screen now, so nothing here shows."
+        else:
+            state = (f" {c_name}&rsquo;s content is off this screen right now, so this is "
+                     f"what it plays, until the next push from {c_name}.")
+        warn = f"""
+          <div class="card note">
+            <h2>Add it on {c_name} instead</h2>
+            <p class="hint">This screen is controlled by {c_name}. What you add here plays
+              only while {c_name}&rsquo;s content is off this screen.{state}</p>
+            {_controller_button(controller, c_name)}
+          </div>"""
+        lead = f"This screen&rsquo;s own content, for when {c_name}&rsquo;s content is off it."
+    else:
+        lead = "Add links and uploads, then arrange the order and timing."
+    intro = f'<p class="eyebrow">Playlist &amp; media</p><h1>Content</h1><p class="lead">{lead}</p>'
+    return _page("Content", "display", cfg, intro + warn + _content_body(cfg), active="content")
+
+
+def _pushed_entries(pushed: list) -> list:
+    """(label, link) for each item a controller sent."""
+    out = []
     for it in pushed:
         kind = it.get("type")
         src = it.get("src") if isinstance(it.get("src"), str) else ""
@@ -2875,6 +2951,28 @@ def _playing_now(pushed: list, from_name: str) -> str:
             label = "Video"
         else:
             label = "Picture"
+        out.append((label, src))
+    return out
+
+
+def _own_entries() -> list:
+    """(label, link) for each item of this screen's own content."""
+    out = []
+    for it in library.list_items():
+        ref = str(it.get("ref", ""))
+        name = str(it.get("name") or "")
+        out.append(("Web page" if name == ref else _esc(name), ref))
+    return out
+
+
+def _playing_card(entries: list, about: str, empty: str) -> str:
+    """"Playing now": each item with its link, and when the screen is holding one back,
+    why and when it asks Google again. The page used to give only a count, so nobody
+    could see what was on the screen, or why a deck wasn't. Only answers already in
+    hand are read: opening the page never asks Google anything. Labels, `about` and
+    `empty` come escaped."""
+    rows = ""
+    for label, src in entries:
         link = src if src.startswith(("http://", "https://")) else ""
         src_html = (
             f'<span class="srcrow"><span class="src" title="{_esc(link)}">{_esc(link)}</span>'
@@ -2889,13 +2987,11 @@ def _playing_now(pushed: list, from_name: str) -> str:
             note = f'<span class="slidenote">Not showing yet: {_esc(verdict[1])}. {when}</span>'
         rows += (f'<div class="item"><span class="name"><span class="nm">{label}</span></span>'
                  f'{src_html}{note}</div>')
-    if not rows:
-        rows = f'<p class="hint">Nothing: {from_name} sent an empty playlist.</p>'
     return f"""
           <div class="card">
             <h2>Playing now</h2>
-            <p class="hint">Sent from {from_name}, played in this order.</p>
-            {rows}
+            <p class="hint">{about}</p>
+            {rows or f'<p class="hint">{empty}</p>'}
           </div>"""
 
 

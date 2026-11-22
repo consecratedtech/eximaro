@@ -93,20 +93,28 @@ def test_the_top_says_who_controls_it_and_at_what_address():
     assert "192.0.2.5" in body
 
 
-def test_remove_pushed_content_sits_below_the_content():
+def test_remove_pushed_content_sits_below_whats_playing():
     pairing.set_controller(dict(CONTROLLER))
     sync._save({"items": [{"type": "url", "src": "https://example.com", "seconds": 10}],
                 "shuffle": False})
     body, _ = _split(_client().get("/").text)
-    assert body.index('action="/received/clear"') > body.index("<h2>Playlist")
-    assert body.index("Controlled by") < body.index("<h2>Playlist")     # who-controls stays on top
+    # who controls it on top, then what's playing, and taking that off at the bottom
+    assert (body.index("Controlled by") < body.index("<h2>Playing now")
+            < body.index('action="/received/clear"'))
 
 
 def test_the_page_stops_inviting_edits_that_will_not_show():
     pairing.set_controller(dict(CONTROLLER))
     sync._save({"items": [], "shuffle": False})
-    body, _ = _split(_client().get("/").text)
-    assert "only shows if that content is removed" in body
+    c = _client()
+    home, _ = _split(c.get("/").text)
+    assert "not here" in home                                  # add it on the controller
+    assert 'action="/api/content/url"' not in home and 'action="/api/content/upload"' not in home
+    # The screen's own content is on its Content tab, which says first that it doesn't
+    # show while the controller's content is on.
+    page, _ = _split(c.get("/content").text)
+    assert page.index("Add it on eximaro-c0ffee instead") < page.index('action="/api/content/url"')
+    assert "nothing here shows" in page
 
 
 # --- names and addresses follow the real devices ----------------------------------
