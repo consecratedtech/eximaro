@@ -55,6 +55,8 @@ from . import (
     sessions,
     sync,
     updater,
+    vitals,
+    vitals_page,
     wifi,
 )
 from . import __version__ as APP_VERSION
@@ -195,9 +197,13 @@ def create_app() -> FastAPI:
         # Replaces the deprecated @app.on_event("startup") and also tears the
         # mDNS advertisement down cleanly on shutdown.
         _advertise_now(app)
+        # Readings for the Health page's Resource use: every 5 minutes, in the
+        # background, and written out on the way down so none are lost.
+        vitals.start()
         try:
             yield
         finally:
+            vitals.stop()
             zc = getattr(app.state, "zc", None)
             if zc is not None:
                 try:
@@ -420,10 +426,11 @@ def create_app() -> FastAPI:
         return _content_page(cfg, device_id)
 
     @app.get("/health", response_class=HTMLResponse)
-    def health():
+    def health(view: str = "day"):
         cfg = current()
         role = cfg.get("role") or "display"
-        return _page("Health", role, cfg, _health_body(cfg, role, device_id, _started), active="health")
+        return _page("Health", role, cfg, _health_body(cfg, role, device_id, _started, view),
+                     active="health")
 
     @app.get("/role", response_class=HTMLResponse)
     def role_confirm(role: str = ""):
@@ -1415,6 +1422,7 @@ _CSS = """
     .status .pulse i{animation:none}
   }
 """
+_CSS += vitals_page.CSS
 
 # Friendly, non-technical tooltip copy reused across pages.
 _TIPS = {
@@ -2507,8 +2515,9 @@ def _fmt_uptime(seconds: float) -> str:
     return " ".join(parts)
 
 
-def _health_body(cfg: dict, role: str, device_id: str, started: float) -> str:
-    """Plain-language status + the recent activity log for this device."""
+def _health_body(cfg: dict, role: str, device_id: str, started: float, view: str = "day") -> str:
+    """Plain-language status, how hard the device is working (the last day, week or
+    month), and the recent activity log."""
     url = f"http://{discovery.primary_ip()}:{config.PORT}"
     rows = []
 
@@ -2524,7 +2533,7 @@ def _health_body(cfg: dict, role: str, device_id: str, started: float) -> str:
     # The packaged version string has read 0.0.1 on every build ever made, so it
     # can't answer "is this screen on the current code?". The source stamp can.
     row("Software", f'<span class="mono">{_esc(config.VERSION)}</span>')
-    row("Uptime", _esc(_fmt_uptime(time.time() - started)))
+    row("App running", _esc(_fmt_uptime(time.time() - started)))
 
     if role == "controller":
         row("Paired displays", str(len(pairing.list_displays())))
@@ -2557,7 +2566,7 @@ def _health_body(cfg: dict, role: str, device_id: str, started: float) -> str:
 
     intro = ('<p class="eyebrow">Status &amp; activity</p><h1>Health</h1>'
              '<p class="lead">A quick look at what this device is doing.</p>')
-    return intro + status_card + log_card
+    return intro + status_card + vitals_page.cards(view) + log_card
 
 
 def _targets_control(it: dict, displays) -> str:
