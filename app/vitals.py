@@ -14,6 +14,7 @@ left out, and nothing in here can take the app or the screen down with it.
 """
 
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -37,6 +38,8 @@ POWER_FLAGS = 0x1 | 0x10000                                  # the power supply 
 HEAT_FLAGS = 0x2 | 0x4 | 0x8 | 0x20000 | 0x40000 | 0x80000   # it slowed itself down
 
 LEVELS = {"good": 0, "watch": 1, "check": 2}
+
+NBSP = "\u00a0"            # keeps a number and its unit together when a line wraps
 
 
 # --- reading the numbers ----------------------------------------------------------
@@ -132,37 +135,60 @@ def throttled():
     return int(out.strip().split("=", 1)[1], 16)
 
 
-def _kiosk_cgroup():
-    """The TV browser's cgroup: the kiosk unit that sits beside this app's own unit
-    (eximaro.service -> eximaro-kiosk.service)."""
-    base = SYS / "fs" / "cgroup"
-    for line in _read(PROC / "self" / "cgroup").splitlines():
-        path = line.split(":", 2)[-1].strip().rstrip("/")
-        parent, _, unit = path.rpartition("/")
-        if unit.endswith(".service"):
-            guess = base / parent.lstrip("/") / (unit[: -len(".service")] + "-kiosk.service")
-            if guess.is_dir():
-                return guess
-    # Run by hand (a test copy started over SSH): find the kiosk by its name.
-    for guess in sorted((base / "system.slice").glob("*-kiosk.service")):
-        return guess
-    return None
+# What the kiosk's Chromium is called in /proc (the kernel cuts names at 15 letters).
+_BROWSERS = ("chromium", "chrome", "chromium-browse")
+
+
+def _kiosk_pids():
+    """The TV's browser: the Chromium this app's user runs with --kiosk, and every
+    process it started (its renderers, graphics and helpers).
+
+    Found by its processes, not by its systemd unit. The kiosk's login session moves
+    them out of the unit, and a Pi's kernel keeps no per-unit memory count anyway
+    (it starts with cgroup_disable=memory). Both found on a real Pi 4."""
+    me = os.getuid() if hasattr(os, "getuid") else None
+    children, mains = {}, []
+    for d in PROC.iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            if me is not None and d.stat().st_uid != me:
+                continue
+            stat = _read(d / "stat")
+            name = stat[stat.index("(") + 1:stat.rindex(")")]
+            ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+            children.setdefault(ppid, []).append(int(d.name))
+            if name in _BROWSERS:
+                # Chromium rewrites its own command line as one string with spaces.
+                args = (d / "cmdline").read_bytes().replace(b"\0", b" ").split()
+                if b"--kiosk" in args and not any(a.startswith(b"--type=") for a in args):
+                    mains.append(int(d.name))
+        except (OSError, ValueError, IndexError):
+            continue        # gone since the list was made
+    found, todo = [], list(mains)
+    while todo:
+        pid = todo.pop()
+        if pid not in found:
+            found.append(pid)
+            todo.extend(children.get(pid, ()))
+    return found
 
 
 def browser_memory():
     """MB the TV's browser holds that can't simply be dropped: its own memory plus the
-    shared buffers it draws the screen with. File cache doesn't count."""
-    cg = _kiosk_cgroup()
-    if cg is None:
-        return None
-    stat = {}
-    for line in _read(cg / "memory.stat").splitlines():
-        key, _, val = line.partition(" ")
-        if val.strip().isdigit():
-            stat[key] = int(val)
-    if "anon" not in stat:
-        return None
-    return round((stat["anon"] + stat.get("shmem", 0)) / 1048576)
+    shared buffers it draws the screen with, each process counted for its fair share
+    of what it shares. Program files and file cache don't count."""
+    kb, seen = 0, False
+    for pid in _kiosk_pids():
+        try:
+            text = _read(PROC / str(pid) / "smaps_rollup")
+        except OSError:
+            continue        # a renderer that closed just now
+        for line in text.splitlines():
+            if line.startswith(("Pss_Anon:", "Pss_Shmem:")):
+                kb += int(line.split()[1])
+                seen = True
+    return round(kb / 1024) if seen else None
 
 
 def app_memory():
@@ -339,8 +365,8 @@ def _num(r, key):
 def size(mb: float) -> str:
     """980 MB, 1.7 GB."""
     if mb < 1000:
-        return f"{mb:.0f} MB"
-    return f"{mb / 1024:.1f} GB"
+        return f"{mb:.0f}{NBSP}MB"
+    return f"{mb / 1024:.1f}{NBSP}GB"
 
 
 def when(t: float, now=None) -> str:
@@ -349,19 +375,19 @@ def when(t: float, now=None) -> str:
     now = time.time() if now is None else now
     lt = time.localtime(t)
     if now - t < 6 * 86400:
-        return time.strftime("%a %H:%M", lt)
-    return time.strftime("%b ", lt) + str(lt.tm_mday)
+        return time.strftime("%a", lt) + NBSP + time.strftime("%H:%M", lt)
+    return time.strftime("%b", lt) + NBSP + str(lt.tm_mday)
 
 
 def span(days: float) -> str:
     if days < 2:
         return "about a day"
     if days < 14:
-        return f"about {days:.0f} days"
+        return f"about {days:.0f}{NBSP}days"
     if days < 60:
-        return f"about {days / 7:.0f} weeks"
+        return f"about {days / 7:.0f}{NBSP}weeks"
     if days < 730:
-        return f"about {days / 30:.0f} months"
+        return f"about {days / 30:.0f}{NBSP}months"
     return "years"
 
 
@@ -482,11 +508,11 @@ def verdicts(now_r: dict, readings: list, now=None, pi=None) -> list:
     if c is not None or temps:
         peak = max(temps + ([c] if c is not None else []))
         limit = 80 if pi else 90
-        parts = ([f"{c:.0f} °C now"] if c is not None else []) + \
-                ([f"{peak:.0f} °C at its hottest this week"] if temps else [])
+        parts = ([f"{c:.0f}{NBSP}°C now"] if c is not None else []) + \
+                ([f"{peak:.0f}{NBSP}°C at its hottest this week"] if temps else [])
         text = ", ".join(parts) + "."
         if pi:
-            text += " A Pi slows itself down at 80 °C."
+            text += f" A Pi slows itself down at 80{NBSP}°C."
         level = "check" if peak >= limit else "watch" if peak >= limit - 10 else "good"
         if level == "check":
             text += " Give it more air, or a case with a fan."
@@ -515,7 +541,7 @@ def verdicts(now_r: dict, readings: list, now=None, pi=None) -> list:
     disk = _num(now_r, "d")
     if disk is not None:
         free = _num(now_r, "df")
-        text = f"{disk:.0f}% used" + (f", {free:.0f} GB free." if free is not None else ".")
+        text = f"{disk:.0f}% used" + (f", {free:.0f}{NBSP}GB free." if free is not None else ".")
         level = "check" if disk >= 90 else "watch" if disk >= 80 else "good"
         if level != "good":
             text += " Removing old videos and pictures frees it up."
@@ -529,7 +555,8 @@ def verdicts(now_r: dict, readings: list, now=None, pi=None) -> list:
         restarts = len(boots) - 1
         level = "good"
         if restarts >= 1:
-            text += (f" It restarted {restarts} time{'s' if restarts > 1 else ''} in the last 7 days"
+            times = "once" if restarts == 1 else "twice" if restarts == 2 else f"{restarts} times"
+            text += (f" It restarted {times} in the last 7{NBSP}days"
                      " (a power cut, a full update, or someone restarting it).")
             if restarts >= 4:
                 level = "watch"
@@ -548,9 +575,9 @@ def _for(seconds: float) -> str:
 def _hours(seconds: float) -> str:
     h = int(seconds // 3600)
     if h >= 1:
-        return f"{h} hour{'s' if h > 1 else ''}"
+        return f"{h}{NBSP}hour{'s' if h > 1 else ''}"
     m = max(1, int(seconds // 60))
-    return f"{m} minute{'s' if m > 1 else ''}"
+    return f"{m}{NBSP}minute{'s' if m > 1 else ''}"
 
 
 def _times(ts, now) -> str:

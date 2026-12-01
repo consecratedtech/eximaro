@@ -62,6 +62,16 @@ def _nice(x: float) -> float:
     return 10 * p
 
 
+def _mb_axis(top: float):
+    """A chart top just above `top` MB that reads as a round number, and the middle
+    line in the same unit: 400 MB and 200 MB, or 4 GB and 2 GB."""
+    if top <= 800:
+        hi = _nice(top)
+        return hi, ((0, "0"), (hi / 2, vitals.size(hi / 2)), (hi, vitals.size(hi)))
+    g = _nice(top / 1024)
+    return g * 1024, ((0, "0"), (g * 512, f"{g / 2:g}{vitals.NBSP}GB"), (g * 1024, f"{g:g}{vitals.NBSP}GB"))
+
+
 def _chart(title, now_text, pts, view, now, lo, hi, ticks, fmt, about, ref=None):
     length, step, xlabels = VIEWS[view]
     start = now - length
@@ -119,7 +129,7 @@ def _pct(v):
 
 
 def _deg(v):
-    return f"{v:.0f} °C"
+    return f"{v:.0f}{vitals.NBSP}°C"
 
 
 def _charts(readings, live, view, now, pi):
@@ -146,10 +156,9 @@ def _charts(readings, live, view, now, pi):
     tv_pts = _series(readings, "tv", start, step)
     tv_now = vitals._num(live, "tv")
     if tv_pts or tv_now:
-        hi = _nice(max([v for _, v in tv_pts] + [tv_now or 0]) * 1.25)
+        hi, ticks = _mb_axis(max([v for _, v in tv_pts] + [tv_now or 0]) * 1.25)
         out.append(_chart("TV browser", f"{vitals.size(tv_now)} now" if tv_now else "",
-                          tv_pts, view, now, 0, hi, ((0, "0"), (hi / 2, vitals.size(hi / 2)),
-                                                     (hi, vitals.size(hi))), vitals.size,
+                          tv_pts, view, now, 0, hi, ticks, vitals.size,
                           "Memory the browser showing your content holds. A restart starts it over."))
 
     temps = _series(readings, "c", start, step, highest=True)
@@ -157,9 +166,9 @@ def _charts(readings, live, view, now, pi):
     if temps or c is not None:
         top = 90 if pi else 100
         limit = 80 if pi else 90
-        out.append(_chart("Temperature", f"{c:.0f} °C now" if c is not None else "", temps, view, now,
-                          20, top, ((20, "20 °C"), (50, "50 °C"), (limit, f"{limit} °C")), _deg,
-                          f"The red line is {limit} °C, where it slows itself down to cool off.",
+        out.append(_chart("Temperature", f"{_deg(c)} now" if c is not None else "", temps, view, now,
+                          20, top, ((20, _deg(20)), (50, _deg(50)), (limit, _deg(limit))), _deg,
+                          f"The red line is {_deg(limit)}, where it slows itself down to cool off.",
                           ref=limit))
 
     disk = vitals._num(live, "d")
@@ -190,7 +199,8 @@ def _days_table(readings, now, pi):
     body = ""
     for day in sorted(days, reverse=True)[:30]:
         rows = days[day]
-        label = time.strftime("%a %b ", time.localtime(rows[0]["t"])) + str(time.localtime(rows[0]["t"]).tm_mday)
+        lt = time.localtime(rows[0]["t"])
+        label = time.strftime("%a %b", lt) + vitals.NBSP + str(lt.tm_mday)   # on a narrow phone: Mon / Nov 30
         cells = [col(rows, "cpu", "avg", _pct), col(rows, "mu", "max", vitals.size),
                  col(rows, "tv", "max", vitals.size), col(rows, "c", "max", _deg)]
         if flags:
@@ -215,7 +225,8 @@ def cards(view: str = "day", now=None) -> str:
     checks = [r["what"] for r in rows if r["level"] == "check"]
     watches = [r["what"] for r in rows if r["level"] == "watch"]
     if checks:
-        lead = ("check", f"Needs a look: {', '.join(checks)}.")
+        lead = ("check", f"Needs a look: {', '.join(checks)}."
+                + (f" Keep an eye on: {', '.join(watches)}." if watches else ""))
     elif watches:
         lead = ("watch", f"Mostly good. Keep an eye on: {', '.join(watches)}.")
     else:
@@ -257,7 +268,8 @@ CSS = """
   .vst.watch i{border:2px solid var(--muted)}
   .vst.check i{background:var(--danger)}
   .vst.check{color:var(--danger)}
-  .vlead .vst{white-space:normal}
+  .vlead .vst{white-space:normal;align-items:flex-start}
+  .vlead .vst i{margin-top:.42em}
   .vrange{display:flex;gap:2px;background:var(--surface);border:1px solid var(--line);
     border-radius:var(--r-pill);padding:3px;margin:0 0 10px;width:max-content}
   .vrange a{font-size:.8rem;font-weight:600;color:var(--muted);padding:6px 14px;
@@ -300,6 +312,13 @@ CSS = """
   .vdays th,.vdays td{text-align:right;padding:6px 5px;border-top:1px solid var(--line);white-space:nowrap}
   .vdays th:first-child,.vdays td:first-child{text-align:left}
   .vdays th{color:var(--muted);font-weight:600;white-space:normal;vertical-align:bottom}
+  @media (max-width:560px){
+    .vlist .hrow{display:block}
+    .vlist .hk{display:block;width:auto;margin:0 0 2px}
+    .vdays table{font-size:.74rem}
+    .vdays th,.vdays td{padding:6px 3px}
+    .vdays td:first-child{white-space:normal}
+  }
 """
 
 # Hover, tap or arrow keys on a chart show the value at that moment. Names and values

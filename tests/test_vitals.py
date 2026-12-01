@@ -49,16 +49,33 @@ def pi(tmp_path, monkeypatch):
     (proc / "uptime").write_text("100000.5 380000.1\n")
     (proc / "sys" / "kernel" / "random").mkdir(parents=True)
     (proc / "sys" / "kernel" / "random" / "boot_id").write_text("6f1c2a0e-91d4-4c1b-a7de-0c55e2f1b9a3\n")
-    (proc / "self" / "cgroup").write_text("0::/system.slice/eximaro.service\n")
     (proc / "self" / "status").write_text("Name:\tpython\nVmRSS:\t   97280 kB\n")
+    # The TV: cage, the kiosk Chromium under it and that Chromium's own processes, as
+    # a real Pi 4 lists them. Pss_* is each process's fair share of what it shares.
+    for pid, name, ppid, args, anon, shmem in (
+            (1406, "cage", 1, "/usr/bin/cage -- chromium --kiosk", 19456, 0),
+            (1428, "chromium", 1406, "chromium --kiosk http://localhost:8080/screen", 500000, 3000),
+            (1453, "chromium", 1428, "chromium --type=zygote", 4000, 0),
+            (1551, "chromium", 1453, "chromium --type=renderer", 400000, 14600),
+            (1600, "chromium", 1453, "chromium --type=renderer", None, 0),     # closed just now
+            (3000, "chromium", 1, "chromium --headless=new about:blank", 777000, 0),
+            (3001, "chromium", 3000, "chromium --type=renderer", 777000, 0),
+            (2001, "python", 1, "python -m app", 90000, 0)):
+        d = proc / str(pid)
+        d.mkdir()
+        (d / "stat").write_text(f"{pid} ({name}) S {ppid} {pid} {pid} 0 -1 4194560\n")
+        # Chromium rewrites its own command line as one string with spaces; others keep
+        # the usual one word per NUL.
+        (d / "cmdline").write_bytes((args if name == "chromium" else args.replace(" ", "\0")).encode() + b"\0")
+        if anon is not None:
+            (d / "smaps_rollup").write_text(
+                f"00400000-7fff0000 ---p 00000000 00:00 0 [rollup]\nRss: 99999 kB\nPss: 99999 kB\n"
+                f"Pss_Anon: {anon} kB\nPss_File: 88888 kB\nPss_Shmem: {shmem} kB\n")
     (proc / "device-tree" / "model").write_text("Raspberry Pi 4 Model B Rev 1.5\x00")
     zone = sys_ / "class" / "thermal" / "thermal_zone0"
     zone.mkdir(parents=True)
     (zone / "type").write_text("cpu-thermal\n")
     (zone / "temp").write_text("40400\n")
-    kiosk = sys_ / "fs" / "cgroup" / "system.slice" / "eximaro-kiosk.service"
-    kiosk.mkdir(parents=True)
-    (kiosk / "memory.stat").write_text("anon 734003200\nfile 300000000\nkernel 1000\nshmem 209715200\n")
     monkeypatch.setattr(vitals, "PROC", proc)
     monkeypatch.setattr(vitals, "SYS", sys_)
     monkeypatch.setattr(vitals, "throttled", lambda: 0)
@@ -86,7 +103,10 @@ def _every_5_min(start, end, **fixed):
 
 
 def _row(rows, what):
-    return next(r for r in rows if r["what"] == what)
+    """That row, its text with plain spaces (units are joined to their numbers by a
+    no-break space so a line never wraps between them)."""
+    r = next(r for r in rows if r["what"] == what)
+    return dict(r, text=r["text"].replace(vitals.NBSP, " "))
 
 
 # --- the readings ------------------------------------------------------------------
@@ -94,7 +114,8 @@ def _row(rows, what):
 def test_readings_come_from_what_linux_keeps(pi):
     r, cpu = vitals.reading(None, NOW)
     assert (r["mu"], r["mt"], r["sw"]) == (1266, 3795, 0)
-    assert r["tv"] == 900                     # the kiosk's own memory + shared buffers, not cache
+    assert r["tv"] == 900                     # the kiosk Chromium and what it started (not cage, not
+                                              # a headless one): its own memory and shared buffers
     assert r["ap"] == 95 and r["c"] == 40.4 and r["th"] == 0 and r["b"] == BOOT
     assert "cpu" not in r                     # CPU use needs two readings to compare
     (pi / "stat").write_text("cpu  1300 0 600 8500 600 0 0 0 0 0\nbtime 1764300000\n")
@@ -259,7 +280,7 @@ def test_a_power_dip_says_when_and_what_to_do():
         readings[i] = dict(readings[i], th=0x50000)        # ...and "since it started" after
     row = _row(vitals.verdicts(_r(NOW, th=0x50000), readings, NOW, pi=True), "Power")
     assert row["level"] == "check" and "dipped too low" in row["text"]
-    assert vitals.when(readings[100]["t"], NOW) in row["text"]
+    assert vitals.when(readings[100]["t"], NOW).replace(vitals.NBSP, " ") in row["text"]
     assert "official power supply" in row["text"]
 
 
@@ -286,7 +307,7 @@ def test_storage_cpu_and_restarts():
     assert _row(rows, "CPU")["level"] == "check"
     running = _row(rows, "Running")
     assert running["text"].startswith("Up 3 hours since it last started")
-    assert "restarted 2 times in the last 7 days" in running["text"]
+    assert "restarted twice in the last 7 days" in running["text"]
 
 
 def test_setting_the_clock_is_not_a_restart():
@@ -295,6 +316,24 @@ def test_setting_the_clock_is_not_a_restart():
     readings = _every_5_min(NOW - 2 * DAY, NOW - DAY) + _every_5_min(NOW - DAY + 5 * 3600, NOW)
     running = _row(vitals.verdicts(_r(NOW, up=2 * DAY), readings, NOW, pi=True), "Running")
     assert "restarted" not in running["text"] and running["level"] == "good"
+
+
+def test_a_number_and_its_unit_stay_on_one_line():
+    rows = vitals.verdicts(_r(NOW, c=82.0, up=3 * DAY, df=4.0), _every_5_min(NOW - 2 * DAY, NOW),
+                           NOW, pi=True)
+    words = " ".join(r["text"] for r in rows)
+    assert "82\u00a0°C" in words and "80\u00a0°C" in words and "3.7\u00a0GB" in words
+    assert not re.search(r"\d (MB|GB|°C|days|hours|minutes)\b", words), words
+    assert vitals.size(980) == "980\u00a0MB" and vitals_page._deg(41) == "41\u00a0°C"
+
+
+def test_the_browser_chart_tops_out_at_a_round_number():
+    def axis(top):
+        hi, ticks = vitals_page._mb_axis(top)
+        return hi, [label.replace(vitals.NBSP, " ") for _, label in ticks]
+    assert axis(324) == (400, ["0", "200 MB", "400 MB"])
+    assert axis(3200) == (4096, ["0", "2 GB", "4 GB"])         # not "3.9 GB" for 4000 MB
+    assert axis(1100) == (1536, ["0", "0.75 GB", "1.5 GB"])
 
 
 def test_nothing_readable_means_no_rows_not_an_error():
@@ -313,7 +352,7 @@ def _seed(hours=48):
 
 
 def test_before_any_readings_the_page_says_when_they_start(pi):
-    page = _client().get("/health").text
+    page = _client().get("/health").text.replace(vitals.NBSP, " ")
     assert "Resource use" in page and "Nothing leaves this device" in page
     assert "The first reading is taken 5 minutes after the app starts" in page
     assert "1.2 GB of 3.7 GB in use" in page               # read on the spot meanwhile
